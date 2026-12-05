@@ -1,0 +1,121 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isTeacher() {
+      return signedIn() && exists(/databases/$(db)/documents/teachers/$(request.auth.uid));
+    }
+    function isAdmin() {
+      return isTeacher() && get(/databases/$(db)/documents/teachers/$(request.auth.uid)).data.admin == true;
+    }
+    function sectionOpen(q, sec) {
+      let sc = q.get('sched', {}).get(sec, {});
+      return sc.get('closed', false) != true
+        && (sc.get('until', 0) == 0 || request.time.toMillis() < sc.get('until', 0));
+    }
+
+    // Approved teachers (doc id = Auth UID). First admin: create in console with admin = true.
+    match /teachers/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    // Teacher registration requests
+    match /teacherRequests/{uid} {
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && request.resource.data.keys().hasOnly(['uid','name','email','dept','photo','at'])
+        && request.resource.data.uid == uid
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.email is string && request.resource.data.email.size() <= 120
+        && request.resource.data.dept is string && request.resource.data.dept.size() <= 120
+        && request.resource.data.photo is string && request.resource.data.photo.size() <= 60000
+        && (request.resource.data.photo == ''
+            || request.resource.data.photo.matches('data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+'));
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Quizzes: doc id = access code. Students can only GET one (by code) and only while it is open.
+    // Teachers can list/edit only their own quizzes.
+    match /quizzes/{code} {
+      allow get: if signedIn()
+        && (resource.data.open == true || (isTeacher() && resource.data.by == request.auth.uid));
+      allow list: if isTeacher() && resource.data.by == request.auth.uid;
+      allow create: if isTeacher()
+        && code.matches('[A-Z0-9][A-Z0-9_-]{2,29}')
+        && request.resource.data.by == request.auth.uid
+        && request.resource.data.id == code;
+      allow update: if isTeacher() && resource.data.by == request.auth.uid
+        && request.resource.data.by == request.auth.uid
+        && request.resource.data.id == code;
+      allow delete: if isTeacher() && resource.data.by == request.auth.uid;
+    }
+
+    // Answer keys: owner teacher only
+    match /keys/{code} {
+      allow read: if isTeacher() && resource.data.by == request.auth.uid;
+      allow create: if isTeacher() && request.resource.data.by == request.auth.uid;
+      allow update: if isTeacher() && resource.data.by == request.auth.uid
+        && request.resource.data.by == request.auth.uid;
+      allow delete: if isTeacher() && resource.data.by == request.auth.uid;
+    }
+
+    // One attempt per student per quiz: id = CODE_uid
+    match /subs/{subId} {
+      function validShape(d) {
+        return d.keys().hasOnly(['uid','qid','by','name','section','ans','flags','log','at','c0','startedAt','done','reason','dev','ep','idx'])
+          && d.ans is list && d.ans.size() <= 150
+          && d.log is list && d.log.size() <= 100
+          && d.flags is int && d.flags >= 0 && d.flags <= 100
+          && d.done is bool
+          && d.idx is int
+          && d.name is string && d.name.size() >= 3 && d.name.size() <= 80
+          && d.section is string && d.section.size() <= 80
+          && d.reason is string && d.reason.size() <= 200
+          && d.dev is string && d.dev.size() <= 200
+          && d.ep is map;
+      }
+      function canStart(d) {
+        let q = get(/databases/$(db)/documents/quizzes/$(d.qid)).data;
+        return q.open == true && d.by == q.by && d.section in q.sections && sectionOpen(q, d.section);
+      }
+
+      allow get: if (signedIn() && resource != null && resource.data.uid == request.auth.uid)
+        || (isTeacher() && resource != null && resource.data.by == request.auth.uid)
+        || (signedIn() && resource == null && subId.matches('.*_' + request.auth.uid));
+      allow list: if isTeacher() && resource.data.by == request.auth.uid;
+
+      // Student starts an attempt: server decides the start time, quiz/section must be open
+      allow create: if signedIn()
+        && validShape(request.resource.data)
+        && request.resource.data.uid == request.auth.uid
+        && subId == request.resource.data.qid + '_' + request.auth.uid
+        && request.resource.data.startedAt == request.time
+        && request.resource.data.done == false
+        && request.resource.data.flags == 0
+        && request.resource.data.log.size() == 0
+        && request.resource.data.ep == {}
+        && canStart(request.resource.data);
+
+      // Student saves progress / submits: cannot lower flags, shrink the log, touch grading, or write after the time limit
+      allow update: if signedIn()
+        && resource.data.uid == request.auth.uid
+        && resource.data.done == false
+        && validShape(request.resource.data)
+        && request.resource.data.diff(resource.data).unchangedKeys()
+             .hasAll(['uid','qid','by','name','section','startedAt','c0','ep'])
+        && request.resource.data.flags >= resource.data.flags
+        && request.resource.data.log.size() >= resource.data.log.size()
+        && request.time <= resource.data.startedAt
+             + duration.value(get(/databases/$(db)/documents/quizzes/$(resource.data.qid)).data.mins * 60 + 90, 's');
+
+      // Teacher: grade essays, force-submit, allow retake (delete) - own quizzes only
+      allow update: if isTeacher() && resource.data.by == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ep','done','reason']);
+      allow delete: if isTeacher() && resource.data.by == request.auth.uid;
+    }
+  }
+}
